@@ -1,0 +1,20 @@
+# Environment variables
+.env
+
+# Telethon session files & local SQLite databases
+*.session
+*.session-journal
+*.sqlite*
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.log
+
+# Virtual environments
+venv/
+env/
+.venv/
+.tgcloud/
+node_modules/
