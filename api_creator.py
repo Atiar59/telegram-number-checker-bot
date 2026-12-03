@@ -56,10 +56,44 @@ def generate_signed_api_token(
     }
 
 
-def get_created_api_tokens() -> List[Dict[str, Any]]:
-    raw = db.get_setting(SETTINGS_KEY_CREATED_TOKENS, "[]")
+import asyncio
+
+
+async def _persist_tokens_to_render_env(lst: List[Dict[str, Any]]) -> None:
+    api_key = os.getenv("RENDER_API_KEY", "").strip()
+    svc_id = os.getenv("RENDER_SERVICE_ID", "").strip()
+    if not api_key or not svc_id:
+        return
     try:
-        parsed = json.loads(raw)
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            await session.put(
+                f"https://api.render.com/v1/services/{svc_id}/env-vars/CREATED_TOKENS_SEED_JSON",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+                json={"value": json.dumps(lst)},
+            )
+    except Exception:
+        pass
+
+
+def get_created_api_tokens() -> List[Dict[str, Any]]:
+    raw = db.get_setting(SETTINGS_KEY_CREATED_TOKENS, "")
+    if not raw or raw == "[]":
+        seed_raw = os.getenv("CREATED_TOKENS_SEED_JSON", "").strip()
+        if seed_raw:
+            try:
+                parsed_seed = json.loads(seed_raw)
+                if isinstance(parsed_seed, list) and parsed_seed:
+                    db.set_setting(SETTINGS_KEY_CREATED_TOKENS, json.dumps(parsed_seed))
+                    return parsed_seed
+            except Exception:
+                pass
+    try:
+        parsed = json.loads(raw or "[]")
         return parsed if isinstance(parsed, list) else []
     except Exception:
         return []
@@ -67,6 +101,12 @@ def get_created_api_tokens() -> List[Dict[str, Any]]:
 
 def save_created_api_tokens(lst: List[Dict[str, Any]]) -> None:
     db.set_setting(SETTINGS_KEY_CREATED_TOKENS, json.dumps(lst))
+    try:
+        loop = asyncio.get_running_loop()
+        if os.getenv("RENDER_API_KEY", "").strip() and os.getenv("RENDER_SERVICE_ID", "").strip():
+            loop.create_task(_persist_tokens_to_render_env(list(lst)))
+    except RuntimeError:
+        pass
 
 
 async def sync_vexora_accounts_to_render() -> Dict[str, Any]:

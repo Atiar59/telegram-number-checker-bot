@@ -506,7 +506,7 @@ def get_api_management_view() -> Tuple[str, List[List[Button]]]:
         acc_preview = "⚠️ *কোনো Vexora ID & Password যোগ করা হয়নি। নিচের '➕ Add ID & Password' বাটনে চাপ দিয়ে যোগ করুন।*\n"
     else:
         lines = []
-        for idx, a in enumerate(accounts[:6], 1):
+        for idx, a in enumerate(accounts[:20], 1):
             st = a.get("status")
             avail = a.get("available") or 0
             if st == "active":
@@ -518,8 +518,8 @@ def get_api_management_view() -> Tuple[str, List[List[Button]]]:
             else:
                 badge = "❌ Error"
             lines.append(f"{idx}. `{a.get('identifier')}` — {badge}")
-        if len(accounts) > 6:
-            lines.append(f"*...এবং আরও {len(accounts) - 6}টি অ্যাকাউন্ট পুলে আছে।*")
+        if len(accounts) > 20:
+            lines.append(f"*...এবং আরও {len(accounts) - 20}টি অ্যাকাউন্ট পুলে আছে।*")
         acc_preview = "\n".join(lines)
 
     api_badge = "🟢 Active (ON)" if api_on else "🔴 Inactive (OFF)"
@@ -1139,10 +1139,32 @@ def build_bulk_file_content(bulk_res: dict, filter_mode: str = "all") -> str:
 
 # ─── Event Handlers ───────────────────────────────────────────────────────────
 
+async def _safe_edit(event, text: str, buttons=None) -> None:
+    """Edits a callback message safely, ignoring MessageNotModifiedError."""
+    try:
+        if buttons is not None:
+            await event.edit(text, buttons=buttons)
+        else:
+            await event.edit(text)
+    except Exception as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
 def setup_handlers(bot_client: TelegramClient, checker: TelegramChecker):
     """Registers all Telegram bot event handlers."""
     global global_checker
     global_checker = checker
+
+    async def _notify_all_admins(msg_text: str) -> None:
+        all_admins = list(dict.fromkeys(list(config.ADMIN_IDS) + db.get_dynamic_admins()))
+        for aid in all_admins:
+            try:
+                await bot_client.send_message(aid, msg_text)
+            except Exception as ne:
+                logger.warning(f"Failed notifying admin {aid}: {ne}")
+
+    vexora.set_admin_notifier(_notify_all_admins)
 
     # ─── Public Commands ──────────────────────────────────────────────────────
 
@@ -1868,7 +1890,7 @@ def setup_handlers(bot_client: TelegramClient, checker: TelegramChecker):
                 await event.answer("Access denied.", alert=True)
                 return
             text, buttons = get_api_management_view()
-            await event.edit(text, buttons=buttons)
+            await _safe_edit(event, text, buttons=buttons)
             await event.answer()
 
         elif data == b"api_vexora_add":
@@ -1901,7 +1923,7 @@ def setup_handlers(bot_client: TelegramClient, checker: TelegramChecker):
             pending = [a for a in updated if a.get("status") == "pending"]
             total_avail = sum(int(a.get("available") or 0) for a in active)
             text, buttons = get_api_management_view()
-            await event.edit(text, buttons=buttons)
+            await _safe_edit(event, text, buttons=buttons)
             await event.respond(
                 "🔄 **Vexora Accounts Refreshed!**\n"
                 f"• 🟢 Active Accounts: `{len(active)}` / `{len(updated)}`\n"
@@ -3682,6 +3704,20 @@ async def _start_health_server(port: int):
     return server
 
 
+async def _vexora_session_monitor_loop() -> None:
+    """Periodically checks Vexora sessions and auto-relogins / notifies admins on expiration."""
+    await asyncio.sleep(300)
+    while True:
+        try:
+            if vexora.get_vexora_accounts():
+                await vexora.refresh_all_vexora_accounts()
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.warning(f"Vexora session monitor error: {e}")
+        await asyncio.sleep(900)
+
+
 async def main():
     print("=" * 60, flush=True)
     print("🚀 Telegram Number Checker Bot Starting...", flush=True)
@@ -3713,6 +3749,7 @@ async def main():
     bot_client.parse_mode = CustomMarkdownParser
     await bot_client.start(bot_token=config.BOT_TOKEN)
     setup_handlers(bot_client, checker)
+    monitor_task = asyncio.create_task(_vexora_session_monitor_loop())
     bot_me = await bot_client.get_me()
     print(f"✅ Bot Online & Ready: @{bot_me.username}", flush=True)
     if config.ADMIN_IDS:
@@ -3723,6 +3760,7 @@ async def main():
     try:
         await bot_client.run_until_disconnected()
     finally:
+        monitor_task.cancel()
         if health_server is not None:
             health_server.close()
             await health_server.wait_closed()

@@ -4,11 +4,12 @@ Multi-account Web Login + Pending Device Approval + /api/tgcheck Pool Rotation
 """
 
 import asyncio
+import datetime
 import json
 import os
 import re
 import time
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import aiohttp
 
 import database as db
@@ -21,6 +22,77 @@ VEXORA_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+_BD_TZ = datetime.timezone(datetime.timedelta(hours=6))
+_admin_notifier: Optional[Callable[[str], Awaitable[None]]] = None
+_last_persisted_sig: Optional[str] = None
+
+
+def set_admin_notifier(fn: Optional[Callable[[str], Awaitable[None]]]) -> None:
+    """Registers an async callback used to notify admins of session logouts & re-logins."""
+    global _admin_notifier
+    _admin_notifier = fn
+
+
+def _format_bd_time(ms_ts: Optional[int] = None) -> str:
+    sec = (ms_ts / 1000.0) if ms_ts else time.time()
+    dt = datetime.datetime.fromtimestamp(sec, tz=_BD_TZ)
+    return dt.strftime("%Y-%m-%d %I:%M:%S %p (BD)")
+
+
+async def _notify_admins(text: str) -> None:
+    if _admin_notifier is None:
+        return
+    try:
+        await _admin_notifier(text)
+    except Exception:
+        pass
+
+
+def _accounts_persist_signature(accounts: List[Dict[str, Any]]) -> str:
+    slim = [
+        (
+            a.get("identifier", ""),
+            a.get("password", ""),
+            a.get("vexora_dev", ""),
+            a.get("vexora_session", ""),
+            a.get("status", ""),
+        )
+        for a in accounts
+    ]
+    return json.dumps(slim, sort_keys=False)
+
+
+async def persist_vexora_to_render_env(accounts: List[Dict[str, Any]], force: bool = False) -> bool:
+    """Saves Vexora accounts JSON into Render VEXORA_SEED_JSON env var (no redeploy triggered)."""
+    global _last_persisted_sig
+    api_key = os.getenv("RENDER_API_KEY", "").strip()
+    svc_id = os.getenv("RENDER_SERVICE_ID", "").strip()
+    if not api_key or not svc_id:
+        return False
+
+    sig = _accounts_persist_signature(accounts)
+    if not force and sig == _last_persisted_sig:
+        return True
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.put(
+                f"https://api.render.com/v1/services/{svc_id}/env-vars/VEXORA_SEED_JSON",
+                headers={
+                    "Authorization": f"Bearer {api_key}",
+                    "Accept": "application/json",
+                    "Content-Type": "application/json",
+                },
+                json={"value": json.dumps(accounts)},
+            ) as resp:
+                if resp.status in (200, 201):
+                    _last_persisted_sig = sig
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def _load_initial_vexora_seed() -> List[Dict[str, Any]]:
@@ -97,6 +169,12 @@ def get_vexora_accounts() -> List[Dict[str, Any]]:
 def save_vexora_accounts(accounts: List[Dict[str, Any]]) -> None:
     db.set_setting(SETTINGS_KEY_VEXORA_SEEDED, "1")
     db.set_setting(SETTINGS_KEY_VEXORA_ACCOUNTS, json.dumps(accounts))
+    try:
+        loop = asyncio.get_running_loop()
+        if os.getenv("RENDER_API_KEY", "").strip() and os.getenv("RENDER_SERVICE_ID", "").strip():
+            loop.create_task(persist_vexora_to_render_env([dict(a) for a in accounts]))
+    except RuntimeError:
+        pass
 
 
 def remove_vexora_account(identifier: str) -> bool:
@@ -274,6 +352,7 @@ async def check_pending_approval(account: Dict[str, Any]) -> Dict[str, Any]:
                     updated["vexora_session"] = new_cookies.get("vexora_session") or account.get("vexora_session", "")
                     st_res = await fetch_vexora_account_status(updated)
                     if st_res.get("ok"):
+                        now_ms = int(time.time() * 1000)
                         updated.update({
                             "status": "active"
                             if (not st_res.get("blocked") and st_res.get("enabled") and st_res.get("available", 0) > 0)
@@ -284,17 +363,35 @@ async def check_pending_approval(account: Dict[str, Any]) -> Dict[str, Any]:
                             "quota_left": st_res.get("quota_left", 0),
                             "first_name": st_res.get("first_name") or account.get("first_name") or account["identifier"],
                             "last_error": "",
-                            "last_checked": int(time.time() * 1000),
+                            "last_relogin_at": now_ms,
+                            "last_checked": now_ms,
                         })
+                        await _notify_admins(
+                            "✅ **Vexora ডিভাইস Approval সম্পন্ন ও লগ-ইন সফল!**\n"
+                            "━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"🆔 **অ্যাকাউন্ট:** `{updated['identifier']}` ({updated['first_name']})\n"
+                            f"🕒 **সময়:** `{_format_bd_time(now_ms)}`\n"
+                            f"🎟️ **বাকি চেক:** `{updated['available']}` / `{updated['daily_cap']}`"
+                        )
                         return updated
                     re_login = await login_vexora_account(
                         account["identifier"], account["password"], updated["vexora_dev"]
                     )
                     if re_login.get("ok") and re_login.get("status") != "pending":
+                        now_ms = int(time.time() * 1000)
                         merged = dict(account)
                         merged.update(re_login)
+                        merged["last_relogin_at"] = now_ms
+                        await _notify_admins(
+                            "✅ **Vexora ডিভাইস Approval সম্পন্ন ও লগ-ইন সফল!**\n"
+                            "━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"🆔 **অ্যাকাউন্ট:** `{merged['identifier']}`\n"
+                            f"🕒 **সময়:** `{_format_bd_time(now_ms)}`\n"
+                            f"🎟️ **বাকি চেক:** `{merged.get('available', 0)}` / `{merged.get('daily_cap', 1000)}`"
+                        )
                         return merged
                 elif isinstance(data, dict) and data.get("status") in ("denied", "expired"):
+                    now_ms = int(time.time() * 1000)
                     updated = dict(account)
                     updated["status"] = "error"
                     updated["last_error"] = (
@@ -302,7 +399,15 @@ async def check_pending_approval(account: Dict[str, Any]) -> Dict[str, Any]:
                         if data.get("status") == "denied"
                         else "Approval request expired"
                     )
-                    updated["last_checked"] = int(time.time() * 1000)
+                    updated["last_checked"] = now_ms
+                    if account.get("status") != "error":
+                        await _notify_admins(
+                            "❌ **Vexora Approval বাতিল/মেয়াদোত্তীর্ণ!**\n"
+                            "━━━━━━━━━━━━━━━━━━━━━━\n"
+                            f"🆔 **অ্যাকাউন্ট:** `{updated['identifier']}`\n"
+                            f"🕒 **সময়:** `{_format_bd_time(now_ms)}`\n"
+                            f"⚠️ **কারণ:** `{updated['last_error']}`"
+                        )
                     return updated
     except Exception as e:
         updated = dict(account)
@@ -319,6 +424,7 @@ async def refresh_single_vexora_account(account: Dict[str, Any]) -> Dict[str, An
     if account.get("status") == "pending":
         return await check_pending_approval(account)
 
+    logout_reason = "Session missing"
     if account.get("vexora_session"):
         st_res = await fetch_vexora_account_status(account)
         if st_res.get("ok"):
@@ -341,17 +447,56 @@ async def refresh_single_vexora_account(account: Dict[str, Any]) -> Dict[str, An
             updated["last_error"] = st_res.get("error", "Check failed")
             updated["last_checked"] = int(time.time() * 1000)
             return updated
+        logout_reason = st_res.get("error", "Session expired (401)")
+
+    now_ms = int(time.time() * 1000)
+    acc_name = account.get("first_name") or account.get("identifier")
+    if account.get("status") not in ("error", "pending"):
+        await _notify_admins(
+            "⚠️ **Vexora সেশন লগ আউট হয়েছে!**\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 **অ্যাকাউন্ট:** `{account['identifier']}` ({acc_name})\n"
+            f"🕒 **শনাক্তের সময়:** `{_format_bd_time(now_ms)}`\n"
+            f"📄 **কারণ:** `{logout_reason}`\n"
+            "🔄 **অ্যাকশন:** বট স্বয়ংক্রিয়ভাবে রি-লগইন করার চেষ্টা করছে..."
+        )
 
     re_login = await login_vexora_account(
         account["identifier"], account["password"], account.get("vexora_dev", "")
     )
     updated = dict(account)
+    updated["last_logout_at"] = account.get("last_logout_at") or now_ms
+    updated["last_login_attempt_at"] = now_ms
     if re_login.get("ok"):
         updated.update(re_login)
+        if re_login.get("status") == "pending":
+            await _notify_admins(
+                "⏳ **Vexora রি-লগইন অ্যাপ্রুভাল প্রয়োজন!**\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 **অ্যাকাউন্ট:** `{account['identifier']}`\n"
+                f"🕒 **চেষ্টার সময়:** `{_format_bd_time(now_ms)}`\n"
+                "👉 Vexora অ্যাপে `More > Website login`-এ গিয়ে Approve করে বটে `🔄 Refresh / Approve` চাপুন।"
+            )
+        else:
+            updated["last_relogin_at"] = int(time.time() * 1000)
+            await _notify_admins(
+                "✅ **Vexora অটো রি-লগইন সফল!**\n"
+                "━━━━━━━━━━━━━━━━━━━━━━\n"
+                f"🆔 **অ্যাকাউন্ট:** `{account['identifier']}` ({updated.get('first_name') or acc_name})\n"
+                f"🕒 **সময়:** `{_format_bd_time(updated['last_relogin_at'])}`\n"
+                f"🎟️ **বাকি চেক:** `{updated.get('available', 0)}` / `{updated.get('daily_cap', 1000)}`"
+            )
     else:
         updated["status"] = "error"
         updated["last_error"] = re_login.get("error", "Re-login failed")
         updated["last_checked"] = int(time.time() * 1000)
+        await _notify_admins(
+            "❌ **Vexora অটো রি-লগইন ব্যর্থ হয়েছে!**\n"
+            "━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"🆔 **অ্যাকাউন্ট:** `{account['identifier']}`\n"
+            f"🕒 **সময়:** `{_format_bd_time(now_ms)}`\n"
+            f"⚠️ **কারণ:** `{updated['last_error']}`"
+        )
     return updated
 
 
@@ -576,62 +721,110 @@ async def _call_vexora_tgcheck_chunk(
     account: Dict[str, Any],
     phone_chunk: List[str],
 ) -> Dict[str, Any]:
-    timeout = aiohttp.ClientTimeout(total=45)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async def _do_call(acc: Dict[str, Any]) -> Tuple[int, Any]:
-            async with session.post(
-                f"{VEXORA_BASE_URL}/api/tgcheck",
-                headers=_vexora_headers(acc),
-                json={"action": "check", "numbers": phone_chunk},
-            ) as resp:
-                data = await resp.json(content_type=None)
-                return resp.status, data
+    timeout = aiohttp.ClientTimeout(total=90)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async def _do_call(acc: Dict[str, Any]) -> Tuple[int, Any]:
+                last_err: Optional[Exception] = None
+                for attempt in range(2):
+                    try:
+                        async with session.post(
+                            f"{VEXORA_BASE_URL}/api/tgcheck",
+                            headers=_vexora_headers(acc),
+                            json={"action": "check", "numbers": phone_chunk},
+                        ) as resp:
+                            data = await resp.json(content_type=None)
+                            return resp.status, data
+                    except (asyncio.TimeoutError, aiohttp.ClientError) as net_err:
+                        last_err = net_err
+                        if attempt == 0:
+                            await asyncio.sleep(1.0)
+                raise last_err if last_err else RuntimeError("Network error")
 
-        res_status, data = await _do_call(account)
+            res_status, data = await _do_call(account)
 
-        if res_status in (401, 403):
-            re_login = await login_vexora_account(
-                account["identifier"], account["password"], account.get("vexora_dev", "")
-            )
-            if re_login.get("ok") and re_login.get("status") == "active":
-                account["vexora_dev"] = re_login["vexora_dev"]
-                account["vexora_session"] = re_login["vexora_session"]
-                account["status"] = re_login["status"]
-                account["available"] = re_login["available"]
-                res_status, data = await _do_call(account)
-            elif re_login.get("ok") and re_login.get("status") == "pending":
-                account["status"] = "pending"
-                account["vexora_dev"] = re_login.get("vexora_dev", "")
-                account["vexora_session"] = ""
-                account["last_error"] = "Approval required in Vexora app"
-                return {"ok": False, "rotate": True, "error": "Account pending approval"}
-            else:
-                account["status"] = "error"
-                account["last_error"] = re_login.get("error", "Session expired")
-                return {"ok": False, "rotate": True, "error": account["last_error"]}
+            if res_status in (401, 403):
+                now_ms = int(time.time() * 1000)
+                acc_name = account.get("first_name") or account.get("identifier")
+                account["last_logout_at"] = now_ms
+                account["last_login_attempt_at"] = now_ms
+                await _notify_admins(
+                    "⚠️ **Vexora সেশন লগ আউট হয়েছে (চেক করার সময়)!**\n"
+                    "━━━━━━━━━━━━━━━━━━━━━━\n"
+                    f"🆔 **অ্যাকাউন্ট:** `{account['identifier']}` ({acc_name})\n"
+                    f"🕒 **সময়:** `{_format_bd_time(now_ms)}`\n"
+                    f"📄 **কারণ:** `HTTP {res_status}`\n"
+                    "🔄 **অ্যাকশন:** স্বয়ংক্রিয়ভাবে রি-লগইন চেষ্টা করা হচ্ছে..."
+                )
+                re_login = await login_vexora_account(
+                    account["identifier"], account["password"], account.get("vexora_dev", "")
+                )
+                if re_login.get("ok") and re_login.get("status") == "active":
+                    re_ms = int(time.time() * 1000)
+                    account["vexora_dev"] = re_login["vexora_dev"]
+                    account["vexora_session"] = re_login["vexora_session"]
+                    account["status"] = re_login["status"]
+                    account["available"] = re_login["available"]
+                    account["last_relogin_at"] = re_ms
+                    await _notify_admins(
+                        "✅ **Vexora অটো রি-লগইন সফল!**\n"
+                        "━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"🆔 **অ্যাকাউন্ট:** `{account['identifier']}` ({acc_name})\n"
+                        f"🕒 **সময়:** `{_format_bd_time(re_ms)}`\n"
+                        f"🎟️ **বাকি চেক:** `{account['available']}`"
+                    )
+                    res_status, data = await _do_call(account)
+                elif re_login.get("ok") and re_login.get("status") == "pending":
+                    account["status"] = "pending"
+                    account["vexora_dev"] = re_login.get("vexora_dev", "")
+                    account["vexora_session"] = ""
+                    account["last_error"] = "Approval required in Vexora app"
+                    await _notify_admins(
+                        "⏳ **Vexora রি-লগইন অ্যাপ্রুভাল প্রয়োজন!**\n"
+                        "━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"🆔 **অ্যাকাউন্ট:** `{account['identifier']}`\n"
+                        f"🕒 **সময়:** `{_format_bd_time(now_ms)}`\n"
+                        "👉 Vexora অ্যাপে `More > Website login` অ্যাপ্রুভ করুন।"
+                    )
+                    return {"ok": False, "rotate": True, "error": "Account pending approval"}
+                else:
+                    account["status"] = "error"
+                    account["last_error"] = re_login.get("error", "Session expired")
+                    await _notify_admins(
+                        "❌ **Vexora রি-লগইন ব্যর্থ!**\n"
+                        "━━━━━━━━━━━━━━━━━━━━━━\n"
+                        f"🆔 **অ্যাকাউন্ট:** `{account['identifier']}`\n"
+                        f"🕒 **সময়:** `{_format_bd_time(now_ms)}`\n"
+                        f"⚠️ **কারণ:** `{account['last_error']}`"
+                    )
+                    return {"ok": False, "rotate": True, "error": account["last_error"]}
+    except Exception as e:
+        err_msg = f"Vexora request timeout/error: {type(e).__name__}"
+        account["last_error"] = err_msg
+        return {"ok": False, "rotate": True, "error": err_msg}
 
-        if res_status in (402, 429) or (isinstance(data, dict) and data.get("ok") is False):
-            err_text = str((data or {}).get("error") or f"HTTP {res_status}")
-            if re.search(r"limit|quota|available|blocked|expired|wait", err_text, re.I) or res_status == 402:
-                account["available"] = 0
-                account["status"] = "exhausted"
-            account["last_error"] = err_text
-            return {"ok": False, "rotate": True, "error": err_text}
+    if res_status in (402, 429) or (isinstance(data, dict) and data.get("ok") is False):
+        err_text = str((data or {}).get("error") or f"HTTP {res_status}")
+        if re.search(r"limit|quota|available|blocked|expired|wait", err_text, re.I) or res_status == 402:
+            account["available"] = 0
+            account["status"] = "exhausted"
+        account["last_error"] = err_text
+        return {"ok": False, "rotate": True, "error": err_text}
 
-        if res_status != 200 or not isinstance(data, dict) or not data.get("ok") or not isinstance(data.get("results"), list):
-            return {"ok": False, "rotate": True, "error": (data or {}).get("error") or f"Vexora HTTP {res_status}"}
+    if res_status != 200 or not isinstance(data, dict) or not data.get("ok") or not isinstance(data.get("results"), list):
+        return {"ok": False, "rotate": True, "error": (data or {}).get("error") or f"Vexora HTTP {res_status}"}
 
-        if data.get("status"):
-            st = data["status"]
-            account["available"] = 999999 if st.get("admin") else int(st.get("available") or 0)
-            account["used_today"] = int(st.get("used_today") or account.get("used_today") or 0)
-            account["daily_cap"] = int(st.get("daily_cap") or account.get("daily_cap") or 1000)
-            account["quota_left"] = int(st.get("quota_left") or 0)
-            account["status"] = "active" if (account["available"] > 0 and not st.get("blocked")) else "exhausted"
-            account["last_checked"] = int(time.time() * 1000)
-            account["last_error"] = ""
+    if data.get("status"):
+        st = data["status"]
+        account["available"] = 999999 if st.get("admin") else int(st.get("available") or 0)
+        account["used_today"] = int(st.get("used_today") or account.get("used_today") or 0)
+        account["daily_cap"] = int(st.get("daily_cap") or account.get("daily_cap") or 1000)
+        account["quota_left"] = int(st.get("quota_left") or 0)
+        account["status"] = "active" if (account["available"] > 0 and not st.get("blocked")) else "exhausted"
+        account["last_checked"] = int(time.time() * 1000)
+        account["last_error"] = ""
 
-        return {"ok": True, "results": data["results"]}
+    return {"ok": True, "results": data["results"]}
 
 
 async def check_numbers_with_vexora(
@@ -666,7 +859,7 @@ async def check_numbers_with_vexora(
 
     while offset < total and acc_idx < len(usable):
         acc = usable[acc_idx]
-        cap = min(500, int(acc.get("available") or 500)) if int(acc.get("available") or 0) > 0 else 500
+        cap = min(40, int(acc.get("available") or 40)) if int(acc.get("available") or 0) > 0 else 40
         chunk_items = normalized_items[offset : offset + cap]
         if not chunk_items:
             break
