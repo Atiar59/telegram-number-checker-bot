@@ -26,6 +26,7 @@ VEXORA_USER_AGENT = (
 _BD_TZ = datetime.timezone(datetime.timedelta(hours=6))
 _admin_notifier: Optional[Callable[[str], Awaitable[None]]] = None
 _last_persisted_sig: Optional[str] = None
+_startup_seed_merged: bool = False
 
 
 def set_admin_notifier(fn: Optional[Callable[[str], Awaitable[None]]]) -> None:
@@ -63,13 +64,22 @@ def _accounts_persist_signature(accounts: List[Dict[str, Any]]) -> str:
     return json.dumps(slim, sort_keys=False)
 
 
-async def persist_vexora_to_render_env(accounts: List[Dict[str, Any]], force: bool = False) -> bool:
+async def persist_vexora_to_render_env(
+    accounts: List[Dict[str, Any]],
+    force: bool = False,
+    allow_shrink: bool = False,
+) -> bool:
     """Saves Vexora accounts JSON into Render VEXORA_SEED_JSON env var (no redeploy triggered)."""
     global _last_persisted_sig
     api_key = os.getenv("RENDER_API_KEY", "").strip()
     svc_id = os.getenv("RENDER_SERVICE_ID", "").strip()
     if not api_key or not svc_id:
         return False
+
+    if not allow_shrink:
+        seed_now = _load_initial_vexora_seed()
+        if seed_now and len(accounts) < len(seed_now):
+            return False
 
     sig = _accounts_persist_signature(accounts)
     if not force and sig == _last_persisted_sig:
@@ -148,31 +158,43 @@ def _vexora_headers(account: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
 
 
 def get_vexora_accounts() -> List[Dict[str, Any]]:
-    seeded = db.get_setting(SETTINGS_KEY_VEXORA_SEEDED, "0")
+    global _startup_seed_merged
     raw = db.get_setting(SETTINGS_KEY_VEXORA_ACCOUNTS, "")
-    if seeded != "1" and (not raw or raw == "[]"):
+    parsed: List[Dict[str, Any]] = []
+    if raw:
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list):
+                parsed = loaded
+        except Exception:
+            parsed = []
+
+    if not _startup_seed_merged:
+        _startup_seed_merged = True
         seed_accounts = _load_initial_vexora_seed()
         if seed_accounts:
-            db.set_setting(SETTINGS_KEY_VEXORA_SEEDED, "1")
-            db.set_setting(SETTINGS_KEY_VEXORA_ACCOUNTS, json.dumps(seed_accounts))
-            return [dict(a) for a in seed_accounts]
+            existing_ids = {str(a.get("identifier", "")).strip() for a in parsed}
+            added_any = False
+            for sa in seed_accounts:
+                sid = str(sa.get("identifier", "")).strip()
+                if sid and sid not in existing_ids:
+                    parsed.append(dict(sa))
+                    existing_ids.add(sid)
+                    added_any = True
+            if added_any or not parsed:
+                db.set_setting(SETTINGS_KEY_VEXORA_SEEDED, "1")
+                db.set_setting(SETTINGS_KEY_VEXORA_ACCOUNTS, json.dumps(parsed))
 
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-        return parsed if isinstance(parsed, list) else []
-    except Exception:
-        return []
+    return parsed
 
 
-def save_vexora_accounts(accounts: List[Dict[str, Any]]) -> None:
+def save_vexora_accounts(accounts: List[Dict[str, Any]], allow_shrink: bool = False) -> None:
     db.set_setting(SETTINGS_KEY_VEXORA_SEEDED, "1")
     db.set_setting(SETTINGS_KEY_VEXORA_ACCOUNTS, json.dumps(accounts))
     try:
         loop = asyncio.get_running_loop()
         if os.getenv("RENDER_API_KEY", "").strip() and os.getenv("RENDER_SERVICE_ID", "").strip():
-            loop.create_task(persist_vexora_to_render_env([dict(a) for a in accounts]))
+            loop.create_task(persist_vexora_to_render_env([dict(a) for a in accounts], allow_shrink=allow_shrink))
     except RuntimeError:
         pass
 
@@ -181,12 +203,12 @@ def remove_vexora_account(identifier: str) -> bool:
     target = str(identifier or "").strip()
     accounts = get_vexora_accounts()
     filtered = [a for a in accounts if str(a.get("identifier", "")).strip() != target]
-    save_vexora_accounts(filtered)
+    save_vexora_accounts(filtered, allow_shrink=True)
     return len(filtered) < len(accounts)
 
 
 def clear_all_vexora_accounts() -> None:
-    save_vexora_accounts([])
+    save_vexora_accounts([], allow_shrink=True)
 
 
 async def fetch_vexora_account_status(account: Dict[str, Any]) -> Dict[str, Any]:
