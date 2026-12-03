@@ -1099,60 +1099,42 @@ def format_bulk_summary_message(bulk_res: dict, remaining_credits: int, plan: st
 
 
 def build_bulk_file_content(bulk_res: dict, filter_mode: str = "all") -> str:
-    """Generates a downloadable text report for bulk results tailored to user filter."""
+    """Generates a clean downloadable text report tailored to the user's filter."""
     used = bulk_res.get("used", [])
     fresh = bulk_res.get("fresh", [])
     banned = bulk_res.get("banned", [])
     invalid = bulk_res.get("invalid", [])
 
-    lines = [
-        "=" * 50,
-        "TELEGRAM NUMBER CHECKER - BULK REPORT",
-        f"Generated At: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
-        f"Total Checked: {bulk_res['total']}",
-        f"Filter Mode: {filter_mode.upper()}",
-        "=" * 50,
-        ""
-    ]
-
     if filter_mode == "registered":
-        lines.append(f"--- [ALREADY REGISTERED / SESSION ONLY ({len(used)})] ---")
-        for x in used:
-            lines.append(x["phone"])
-    elif filter_mode == "fresh":
-        lines.append(f"--- [NON-REGISTERED / FRESH ONLY ({len(fresh)})] ---")
-        for x in fresh:
-            lines.append(x["phone"])
-    elif filter_mode == "banned":
-        lines.append(f"--- [BANNED NUMBERS ONLY ({len(banned)})] ---")
-        for x in banned:
-            lines.append(x["phone"])
-    else:  # "all"
-        if fresh:
-            lines.append(f"--- [NON-REGISTERED / FRESH ({len(fresh)})] ---")
-            for x in fresh:
-                lines.append(f"{x['phone']} | NON-REGISTERED")
-            lines.append("")
+        return "\n".join(x["phone"] for x in used)
+    if filter_mode == "fresh":
+        return "\n".join(x["phone"] for x in fresh)
+    if filter_mode == "banned":
+        return "\n".join(x["phone"] for x in banned)
 
-        if used:
-            lines.append(f"--- [ALREADY REGISTERED / SESSION ({len(used)})] ---")
-            for x in used:
-                lines.append(f"{x['phone']} | ALREADY REGISTERED")
-            lines.append("")
+    # "all": clean grouped sections with count headers and plain numbers only
+    lines = []
+    if fresh:
+        lines.append(f"--- FRESH ({len(fresh)}) ---")
+        lines.extend(x["phone"] for x in fresh)
+        lines.append("")
 
-        if invalid:
-            lines.append(f"--- [INVALID / FLOOD ({len(invalid)})] ---")
-            for x in invalid:
-                lines.append(f"{x['phone']} | INVALID")
-            lines.append("")
+    if used:
+        lines.append(f"--- REGISTERED ({len(used)}) ---")
+        lines.extend(x["phone"] for x in used)
+        lines.append("")
 
-        if banned:
-            lines.append(f"--- [BANNED NUMBERS ({len(banned)})] ---")
-            for x in banned:
-                lines.append(f"{x['phone']} | BANNED")
-            lines.append("")
+    if invalid:
+        lines.append(f"--- INVALID / FLOOD ({len(invalid)}) ---")
+        lines.extend(x["phone"] for x in invalid)
+        lines.append("")
 
-    return "\n".join(lines)
+    if banned:
+        lines.append(f"--- BANNED ({len(banned)}) ---")
+        lines.extend(x["phone"] for x in banned)
+        lines.append("")
+
+    return "\n".join(lines).strip()
 
 
 # ─── Event Handlers ───────────────────────────────────────────────────────────
@@ -3471,19 +3453,24 @@ async def _process_bulk_check(event, phones: List[str], checker: TelegramChecker
         # If user explicitly preferred file delivery, also provide the downloadable report file
         if out_format == "file" and count > 1:
             report_content = build_bulk_file_content(bulk_res, filter_mode)
-            file_bytes = io.BytesIO(report_content.encode("utf-8"))
-            file_bytes.name = f"{filter_mode}_numbers_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
-            await event.respond(f"📁 **Download Report File ({flt_title}):**", file=file_bytes)
+            if report_content:
+                file_bytes = io.BytesIO(report_content.encode("utf-8"))
+                file_bytes.name = f"{filter_mode}_numbers_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+                await event.respond(f"📁 **Download Report File ({flt_title}):**", file=file_bytes)
 
     else:
         # File Mode for large bulk (> 30 numbers): Delivery as .txt file, chat displays summary
-        summary_text += f"\n📁 *{flt_title} are attached in the .txt file below.*"
         report_content = build_bulk_file_content(bulk_res, filter_mode)
-        file_bytes = io.BytesIO(report_content.encode("utf-8"))
-        file_bytes.name = f"{filter_mode}_numbers_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
+        if not report_content:
+            summary_text += f"\nℹ️ *No numbers found for: {flt_title}.*"
+            await status_msg.edit(summary_text)
+        else:
+            summary_text += f"\n📁 *{flt_title} are attached in the .txt file below.*"
+            file_bytes = io.BytesIO(report_content.encode("utf-8"))
+            file_bytes.name = f"{filter_mode}_numbers_{datetime.now().strftime('%Y%m%d_%H%M%S')}.txt"
 
-        await status_msg.edit(summary_text)
-        await event.respond(f"📁 **Download File ({flt_title}):**", file=file_bytes)
+            await status_msg.edit(summary_text)
+            await event.respond(f"📁 **Download File ({flt_title}):**", file=file_bytes)
 
     if not is_admin and plan not in ("vip", "unlimited") and rem_credits <= 0:
         await event.respond(
